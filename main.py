@@ -11,6 +11,9 @@ import os
 import pickle
 import re
 import sys
+import random
+import json
+from datetime import datetime, timedelta
 from telethon import TelegramClient, events
 from telethon.tl.types import MessageMediaWebPage, MessageMediaPhoto, MessageMediaDocument
 from dotenv import load_dotenv
@@ -42,6 +45,13 @@ class WelcomeSettings(StatesGroup):
     waiting_for_useful_links = State()
     waiting_for_admin_contacts = State()
 
+# Определение состояния для добавления рекламного поста
+class AdPostAdding(StatesGroup):
+    waiting_for_ad_text = State()
+    waiting_for_ad_image = State()
+    waiting_for_ad_link = State()
+    waiting_for_ad_schedule = State()
+
 # Установка настроек логирования
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -57,6 +67,12 @@ last_processed_message_id = {}  # Для отслеживания последн
 # Словарь для хранения настроек приветствия по чатам
 welcome_settings = {}
 bot_chats = {}  # Группы, где бот является администратором
+
+# Хранилище для рекламных постов
+ad_posts = []  # Список рекламных постов
+ad_schedule = {}  # Расписание постинга рекламы
+ad_last_posted = {}  # Время последнего поста рекламы для каждого канала
+ad_posting_task = None  # Задача для постинга рекламы
 
 client = TelegramClient('myGrab', api_id, api_hash, system_version="4.16.30-vxMAX")
 bot = Bot(token=bot_token)
@@ -99,6 +115,26 @@ try:
 except FileNotFoundError:
     bot_chats = {}
 
+# Загрузка рекламных постов
+try:
+    with open('ad_posts.pickle', 'rb') as f:
+        ad_posts = pickle.load(f)
+except FileNotFoundError:
+    ad_posts = []
+
+# Загрузка расписания рекламы
+try:
+    with open('ad_schedule.pickle', 'rb') as f:
+        ad_schedule = pickle.load(f)
+except FileNotFoundError:
+    ad_schedule = {}
+
+# Загрузка времени последнего поста рекламы
+try:
+    with open('ad_last_posted.pickle', 'rb') as f:
+        ad_last_posted = pickle.load(f)
+except FileNotFoundError:
+    ad_last_posted = {}
 
 def save_channels():
     with open('channels.pickle', 'wb') as f:
@@ -116,6 +152,18 @@ def save_bot_chats():
     with open('bot_chats.pickle', 'wb') as f:
         pickle.dump(bot_chats, f)
 
+def save_ad_posts():
+    with open('ad_posts.pickle', 'wb') as f:
+        pickle.dump(ad_posts, f)
+
+def save_ad_schedule():
+    with open('ad_schedule.pickle', 'wb') as f:
+        pickle.dump(ad_schedule, f)
+
+def save_ad_last_posted():
+    with open('ad_last_posted.pickle', 'wb') as f:
+        pickle.dump(ad_last_posted, f)
+
 # Функция для форматирования текста приветствия с переменными
 def format_welcome_text(text, user_name, rules_link=None, useful_links=None):
     formatted = text.replace('{{имя}}', user_name)
@@ -124,6 +172,13 @@ def format_welcome_text(text, user_name, rules_link=None, useful_links=None):
     if useful_links:
         formatted = formatted.replace('{{полезные ссылки}}', useful_links)
     return formatted
+
+# Отправка уведомления в Telegram чат
+async def send_notification(message):
+    chat_id = my_id 
+    await bot.send_message(chat_id, message)
+
+bot_id = int(bot_token.split(':')[0])
 
 # Вспомогательная функция для отображения меню настроек чата
 async def show_chat_settings_menu(user_id, chat_id):
@@ -239,14 +294,6 @@ async def admin_contacts_handler(callback_query: types.CallbackQuery):
             "Контакты администраторов не настроены",
             show_alert=True
         )
-
-# Отправка уведомления в Telegram чат
-async def send_notification(message):
-    chat_id = my_id 
-    await bot.send_message(chat_id, message)
-
-
-bot_id = int(bot_token.split(':')[0])
 
 # Обработка выключения модерации
 @dp.callback_query_handler(lambda c: c.data == 'moderation_off')
@@ -562,8 +609,12 @@ async def process_new_text(message: types.Message, state: FSMContext):
                 )
                 stored_data['text'] = new_text
             
-            await message.reply(f"✅ Текст сообщения {message_id_to_edit} успешно изменен.", reply_markup=ReplyKeyboardRemove())
-            logger.info(f"Текст сообщения {message_id_to_edit} изменен вручную.")
+            # НЕМЕДЛЕННАЯ ОТПРАВКА ПОСЛЕ РЕДАКТИРОВАНИЯ
+            await send_edited_post_immediately(message_id_to_edit, stored_data)
+            
+            await message.reply(f"✅ Текст сообщения {message_id_to_edit} успешно изменен и отправлен.", reply_markup=ReplyKeyboardRemove())
+            logger.info(f"Текст сообщения {message_id_to_edit} изменен и отправлен.")
+            
         except Exception as e:
             await message.reply(f"❌ Ошибка при редактировании сообщения: {e}", reply_markup=ReplyKeyboardRemove())
             logger.error(f"Ошибка при редактировании сообщения {message_id_to_edit}: {e}")
@@ -571,6 +622,69 @@ async def process_new_text(message: types.Message, state: FSMContext):
         await message.reply("❌ Сообщение для редактирования не найдено.", reply_markup=ReplyKeyboardRemove())
     
     await state.finish()
+
+async def send_edited_post_immediately(message_id, stored_data):
+    """Немедленно отправляет отредактированный пост в канал-получатель"""
+    try:
+        # Извлекаем ID канала-получателя
+        destination_channel_id = None
+        if 'channel_id' in stored_data:
+            source_channel_id = stored_data['channel_id']
+            destination_channel_id = channel_mapping.get(source_channel_id)
+        
+        if not destination_channel_id:
+            # Если не нашли в маппинге, ищем в moderation_messages
+            if message_id in moderation_messages:
+                moderation_msg = moderation_messages[message_id]
+                match = re.search(r'ID (-?\d+)', moderation_msg.text)
+                if match:
+                    destination_channel_id = int(match.group(1))
+        
+        if not destination_channel_id:
+            logger.error(f"Не найден канал-получатель для сообщения {message_id}")
+            return
+        
+        text = stored_data.get('text', '')
+        
+        if 'telethon_data' in stored_data:
+            telethon_data = stored_data['telethon_data']
+            
+            if 'is_album' in stored_data and stored_data['is_album']:
+                # Отправляем альбом
+                if 'media_list' in telethon_data:
+                    media_list = telethon_data['media_list']
+                    await client.send_file(destination_channel_id, media_list, caption=text)
+            else:
+                # Отправляем одиночное сообщение
+                if 'media' in telethon_data and telethon_data['media']:
+                    media = telethon_data['media']
+                    await client.send_file(destination_channel_id, media, caption=text)
+                else:
+                    await client.send_message(destination_channel_id, text)
+        
+        # Удаляем сообщение с кнопками модерации
+        if message_id in moderation_messages:
+            moderation_msg = moderation_messages[message_id]
+            await bot.delete_message(moderation_msg.chat.id, moderation_msg.message_id)
+        
+        # Удаляем сообщение из чата бота
+        bot_message = stored_data['aiogram_message']
+        if isinstance(bot_message, list):
+            for msg in bot_message:
+                await bot.delete_message(msg.chat.id, msg.message_id)
+        else:
+            await bot.delete_message(bot_message.chat.id, bot_message.message_id)
+        
+        # Очищаем хранилище
+        if message_id in message_storage:
+            del message_storage[message_id]
+        if message_id in moderation_messages:
+            del moderation_messages[message_id]
+            
+        logger.info(f"Отредактированное сообщение {message_id} отправлено в канал {destination_channel_id}")
+        
+    except Exception as e:
+        logger.error(f"Ошибка при отправке отредактированного поста: {e}")
 
 # Функция для создания клавиатуры с меню
 def create_menu_keyboard():
@@ -588,7 +702,10 @@ def create_menu_keyboard():
     keyboard.add(InlineKeyboardButton("Удалить соответствие каналов", callback_data='remove_mapping'))
     keyboard.add(InlineKeyboardButton("Отправить последние сообщения", callback_data='last_messages'))
     keyboard.add(InlineKeyboardButton("Перезагрузить бота", callback_data='restart_bot'))
-
+    
+    # Кнопки для управления рекламой
+    keyboard.add(InlineKeyboardButton("📢 Управление рекламой", callback_data='ad_management'))
+    
     # Меняем текст кнопки "Модерация" в зависимости от статуса модерации
     moderation_text = "Модерация: выкл" if moderation_active else "Модерация: вкл"
     keyboard.add(InlineKeyboardButton(moderation_text, callback_data='toggle_moderation'))
@@ -966,6 +1083,467 @@ async def process_chat_id(message: types.Message, state: FSMContext):
     
     await state.finish()
 
+# Меню управления рекламой
+@dp.callback_query_handler(lambda c: c.data == 'ad_management')
+async def ad_management_menu(callback_query: types.CallbackQuery):
+    keyboard = InlineKeyboardMarkup(row_width=2)
+    keyboard.add(
+        InlineKeyboardButton("Добавить рекламный пост", callback_data='add_ad_post'),
+        InlineKeyboardButton("Показать все посты", callback_data='list_ad_posts')
+    )
+    keyboard.add(
+        InlineKeyboardButton("Удалить рекламный пост", callback_data='delete_ad_post'),
+        InlineKeyboardButton("Настроить расписание", callback_data='ad_schedule_settings')
+    )
+    keyboard.add(
+        InlineKeyboardButton("Включить/выключить автопостинг", callback_data='toggle_ad_posting'),
+        InlineKeyboardButton("Принудительно опубликовать рекламу", callback_data='force_ad_post')
+    )
+    keyboard.add(InlineKeyboardButton("Назад", callback_data='back_to_main'))
+    
+    # Статистика
+    active_channels = len([c for c in destination_channels if ad_schedule.get(c, {}).get('enabled', False)])
+    total_posts = len(ad_posts)
+    
+    message_text = (
+        "📢 Управление рекламными постами\n\n"
+        f"📊 Статистика:\n"
+        f"• Всего постов в базе: {total_posts}\n"
+        f"• Активных каналов с рекламой: {active_channels}\n\n"
+        "Выберите действие:"
+    )
+    
+    await bot.edit_message_text(
+        message_text,
+        chat_id=callback_query.message.chat.id,
+        message_id=callback_query.message.message_id,
+        reply_markup=keyboard
+    )
+    await bot.answer_callback_query(callback_query.id)
+
+# Добавление рекламного поста
+@dp.callback_query_handler(lambda c: c.data == 'add_ad_post')
+async def add_ad_post_handler(callback_query: types.CallbackQuery, state: FSMContext):
+    await AdPostAdding.waiting_for_ad_text.set()
+    async with state.proxy() as data:
+        data['user_id'] = callback_query.from_user.id
+        data['message_id'] = callback_query.message.message_id
+    
+    await bot.send_message(
+        callback_query.from_user.id,
+        "📝 Введите текст рекламного поста:\n\n"
+        "Вы можете использовать разметку:\n"
+        "• **жирный текст**\n"
+        "• *курсив*\n"
+        "• `моноширинный`\n\n"
+        "Для отмены введите /cancel",
+        reply_markup=ReplyKeyboardRemove()
+    )
+    await bot.answer_callback_query(callback_query.id)
+
+@dp.message_handler(state=AdPostAdding.waiting_for_ad_text)
+async def process_ad_text(message: types.Message, state: FSMContext):
+    if message.text == '/cancel':
+        await cancel_ad_creation(message, state)
+        return
+        
+    async with state.proxy() as data:
+        data['text'] = message.text
+        data['user_id'] = message.from_user.id
+    
+    await AdPostAdding.waiting_for_ad_image.set()
+    await message.reply(
+        "🖼 Теперь отправьте изображение для поста (можно пропустить):\n\n"
+        "Отправьте изображение как фото или введите 'пропустить' чтобы продолжить без изображения.\n"
+        "Для отмены введите /cancel"
+    )
+
+@dp.message_handler(state=AdPostAdding.waiting_for_ad_image, content_types=['photo', 'text'])
+async def process_ad_image(message: types.Message, state: FSMContext):
+    if message.text == '/cancel':
+        await cancel_ad_creation(message, state)
+        return
+    
+    async with state.proxy() as data:
+        if message.photo:
+            # Сохраняем file_id изображения
+            data['image'] = message.photo[-1].file_id
+        elif message.text and message.text.lower() == 'пропустить':
+            data['image'] = None
+        else:
+            await message.reply("Пожалуйста, отправьте изображение или введите 'пропустить'")
+            return
+    
+    await AdPostAdding.waiting_for_ad_link.set()
+    await message.reply(
+        "🔗 Теперь введите ссылку для поста (можно пропустить):\n\n"
+        "Введите URL или введите 'пропустить' чтобы продолжить без ссылки.\n"
+        "Для отмены введите /cancel"
+    )
+
+@dp.message_handler(state=AdPostAdding.waiting_for_ad_link)
+async def process_ad_link(message: types.Message, state: FSMContext):
+    if message.text == '/cancel':
+        await cancel_ad_creation(message, state)
+        return
+    
+    async with state.proxy() as data:
+        if message.text.lower() == 'пропустить':
+            data['link'] = None
+        elif message.text.startswith(('http://', 'https://')):
+            data['link'] = message.text
+        else:
+            await message.reply("Пожалуйста, введите корректный URL (начинается с http:// или https://) или 'пропустить'")
+            return
+    
+    # Запрашиваем желаемую дату публикации
+    await AdPostAdding.waiting_for_ad_schedule.set()
+    await message.reply(
+        "📅 Введите желаемую дату и время публикации:\n\n"
+        "Формат: ДД.ММ.ГГГГ ЧЧ:ММ\n"
+        "Пример: 25.12.2024 14:30\n\n"
+        "Или введите 'авто' для автоматического размещения по расписанию.\n"
+        "Для отмены введите /cancel"
+    )
+
+@dp.message_handler(state=AdPostAdding.waiting_for_ad_schedule)
+async def process_ad_schedule(message: types.Message, state: FSMContext):
+    if message.text == '/cancel':
+        await cancel_ad_creation(message, state)
+        return
+    
+    async with state.proxy() as data:
+        if message.text.lower() == 'авто':
+            data['schedule_date'] = None
+        else:
+            try:
+                schedule_date = datetime.strptime(message.text, '%d.%m.%Y %H:%M')
+                data['schedule_date'] = schedule_date
+            except ValueError:
+                await message.reply("Неверный формат даты. Используйте формат: ДД.ММ.ГГГГ ЧЧ:ММ\nПример: 25.12.2024 14:30")
+                return
+    
+    # Создаем пост
+    post = {
+        'id': len(ad_posts) + 1,
+        'text': data['text'],
+        'image': data.get('image'),
+        'link': data.get('link'),
+        'schedule_date': data.get('schedule_date'),
+        'created_at': datetime.now()
+    }
+    
+    ad_posts.append(post)
+    save_ad_posts()
+    
+    # Формируем финальное сообщение
+    post_info = f"📝 Пост #{post['id']}\n"
+    post_info += f"Текст: {post['text'][:100]}...\n"
+    post_info += f"Изображение: {'✅' if post['image'] else '❌'}\n"
+    post_info += f"Ссылка: {post['link'] or '❌'}\n"
+    if post['schedule_date']:
+        post_info += f"Дата публикации: {post['schedule_date'].strftime('%d.%m.%Y %H:%M')}"
+    else:
+        post_info += "Дата публикации: Авто (по расписанию)"
+    
+    await message.reply(f"✅ Рекламный пост добавлен!\n\n{post_info}")
+    await state.finish()
+    
+    # Возвращаемся в меню управления рекламой
+    user_id = data['user_id']
+    await ad_management_menu_user(user_id)
+
+async def ad_management_menu_user(user_id):
+    keyboard = InlineKeyboardMarkup(row_width=2)
+    keyboard.add(
+        InlineKeyboardButton("Добавить рекламный пост", callback_data='add_ad_post'),
+        InlineKeyboardButton("Показать все посты", callback_data='list_ad_posts')
+    )
+    keyboard.add(
+        InlineKeyboardButton("Удалить рекламный пост", callback_data='delete_ad_post'),
+        InlineKeyboardButton("Настроить расписание", callback_data='ad_schedule_settings')
+    )
+    keyboard.add(
+        InlineKeyboardButton("Включить/выключить автопостинг", callback_data='toggle_ad_posting'),
+        InlineKeyboardButton("Принудительно опубликовать рекламу", callback_data='force_ad_post')
+    )
+    keyboard.add(InlineKeyboardButton("Назад", callback_data='back_to_main'))
+    
+    await bot.send_message(user_id, "📢 Управление рекламными постами", reply_markup=keyboard)
+
+async def cancel_ad_creation(message: types.Message, state: FSMContext):
+    await state.finish()
+    await message.reply("❌ Создание рекламного поста отменено.")
+    await ad_management_menu_user(message.from_user.id)
+
+# Список рекламных постов
+@dp.callback_query_handler(lambda c: c.data == 'list_ad_posts')
+async def list_ad_posts_handler(callback_query: types.CallbackQuery):
+    if not ad_posts:
+        await bot.answer_callback_query(callback_query.id, "Нет рекламных постов", show_alert=True)
+        return
+    
+    for i, post in enumerate(ad_posts, 1):
+        post_info = f"📝 Пост #{post['id']}\n"
+        post_info += f"Текст: {post['text'][:200]}...\n"
+        post_info += f"Изображение: {'✅' if post['image'] else '❌'}\n"
+        post_info += f"Ссылка: {post['link'] or '❌'}\n"
+        if post['schedule_date']:
+            post_info += f"Дата: {post['schedule_date'].strftime('%d.%m.%Y %H:%M')}\n"
+        post_info += f"Создан: {post['created_at'].strftime('%d.%m.%Y %H:%M')}"
+        
+        keyboard = InlineKeyboardMarkup()
+        keyboard.add(InlineKeyboardButton("Удалить", callback_data=f'delete_ad_{post["id"]}'))
+        
+        await bot.send_message(callback_query.from_user.id, post_info, reply_markup=keyboard)
+    
+    await bot.answer_callback_query(callback_query.id)
+
+# Удаление рекламного поста
+@dp.callback_query_handler(lambda c: c.data.startswith('delete_ad_'))
+async def delete_ad_post_handler(callback_query: types.CallbackQuery):
+    post_id = int(callback_query.data.split('_')[2])
+    
+    global ad_posts
+    ad_posts = [post for post in ad_posts if post['id'] != post_id]
+    save_ad_posts()
+    
+    await bot.answer_callback_query(callback_query.id, f"Пост #{post_id} удален", show_alert=True)
+    await bot.delete_message(callback_query.message.chat.id, callback_query.message.message_id)
+
+# Настройка расписания рекламы
+@dp.callback_query_handler(lambda c: c.data == 'ad_schedule_settings')
+async def ad_schedule_settings_handler(callback_query: types.CallbackQuery):
+    keyboard = InlineKeyboardMarkup(row_width=1)
+    
+    for channel_id, channel_name in destination_channels.items():
+        is_enabled = ad_schedule.get(channel_id, {}).get('enabled', False)
+        status = "✅" if is_enabled else "❌"
+        keyboard.add(
+            InlineKeyboardButton(
+                f"{status} {channel_name}",
+                callback_data=f'edit_ad_schedule_{channel_id}'
+            )
+        )
+    
+    keyboard.add(InlineKeyboardButton("Назад", callback_data='ad_management'))
+    
+    await bot.edit_message_text(
+        "Выберите канал для настройки расписания рекламы:",
+        chat_id=callback_query.message.chat.id,
+        message_id=callback_query.message.message_id,
+        reply_markup=keyboard
+    )
+    await bot.answer_callback_query(callback_query.id)
+
+@dp.callback_query_handler(lambda c: c.data.startswith('edit_ad_schedule_'))
+async def edit_ad_schedule_handler(callback_query: types.CallbackQuery):
+    channel_id = int(callback_query.data.split('_')[3])
+    channel_name = destination_channels.get(channel_id, f"Канал {channel_id}")
+    
+    schedule = ad_schedule.get(channel_id, {'enabled': False, 'interval_hours': 24})
+    
+    keyboard = InlineKeyboardMarkup(row_width=2)
+    keyboard.add(
+        InlineKeyboardButton("Включить/выключить", callback_data=f'toggle_ad_channel_{channel_id}'),
+        InlineKeyboardButton("Изменить интервал", callback_data=f'change_ad_interval_{channel_id}')
+    )
+    keyboard.add(InlineKeyboardButton("Назад", callback_data='ad_schedule_settings'))
+    
+    status = "✅ Включено" if schedule['enabled'] else "❌ Выключено"
+    last_posted = ad_last_posted.get(channel_id)
+    last_posted_str = f"\nПоследний пост: {last_posted.strftime('%d.%m.%Y %H:%M')}" if last_posted else "\nПостов еще не было"
+    
+    message_text = (
+        f"Настройки рекламы для: {channel_name}\n\n"
+        f"Статус: {status}\n"
+        f"Интервал: {schedule['interval_hours']} часов{last_posted_str}"
+    )
+    
+    await bot.edit_message_text(
+        message_text,
+        chat_id=callback_query.message.chat.id,
+        message_id=callback_query.message.message_id,
+        reply_markup=keyboard
+    )
+    await bot.answer_callback_query(callback_query.id)
+
+@dp.callback_query_handler(lambda c: c.data.startswith('toggle_ad_channel_'))
+async def toggle_ad_channel_handler(callback_query: types.CallbackQuery):
+    channel_id = int(callback_query.data.split('_')[3])
+    
+    if channel_id not in ad_schedule:
+        ad_schedule[channel_id] = {'enabled': False, 'interval_hours': 24}
+    
+    ad_schedule[channel_id]['enabled'] = not ad_schedule[channel_id]['enabled']
+    save_ad_schedule()
+    
+    status = "включена" if ad_schedule[channel_id]['enabled'] else "выключена"
+    await bot.answer_callback_query(callback_query.id, f"Реклама {status}", show_alert=True)
+    
+    # Обновляем сообщение
+    await edit_ad_schedule_handler(callback_query)
+
+# Принудительная публикация рекламы
+@dp.callback_query_handler(lambda c: c.data == 'force_ad_post')
+async def force_ad_post_handler(callback_query: types.CallbackQuery):
+    if not ad_posts:
+        await bot.answer_callback_query(callback_query.id, "Нет рекламных постов для публикации", show_alert=True)
+        return
+    
+    # Выбираем случайный пост
+    post = random.choice(ad_posts)
+    
+    # Публикуем во всех каналах с включенной рекламой
+    published_count = 0
+    for channel_id in destination_channels:
+        if ad_schedule.get(channel_id, {}).get('enabled', False):
+            try:
+                await publish_ad_post(post, channel_id)
+                published_count += 1
+            except Exception as e:
+                logger.error(f"Ошибка при публикации рекламы в канал {channel_id}: {e}")
+    
+    await bot.answer_callback_query(
+        callback_query.id,
+        f"Опубликовано в {published_count} каналах",
+        show_alert=True
+    )
+
+# Функция публикации рекламного поста
+async def publish_ad_post(post, channel_id):
+    """Публикует рекламный пост в указанный канал с использованием Telethon"""
+    try:
+        # Получаем сущность канала
+        channel = await client.get_entity(channel_id)
+        
+        text = post['text']
+        if post.get('link'):
+            text += f"\n\n🔗 {post['link']}"
+        
+        if post.get('image'):
+            # Если есть изображение, загружаем его и отправляем
+            # Для этого нужно скачать изображение по file_id
+            try:
+                # Получаем информацию о файле
+                file_info = await bot.get_file(post['image'])
+                file_path = file_info.file_path
+                
+                # Скачиваем файл
+                downloaded_file = await bot.download_file(file_path)
+                
+                # Сохраняем временно
+                temp_filename = f"temp_image_{post['id']}.jpg"
+                with open(temp_filename, 'wb') as f:
+                    f.write(downloaded_file.read())
+                
+                # Отправляем через Telethon
+                await client.send_file(
+                    channel,
+                    temp_filename,
+                    caption=text,
+                    parse_mode='HTML'
+                )
+                
+                # Удаляем временный файл
+                os.remove(temp_filename)
+            except Exception as e:
+                logger.error(f"Ошибка при обработке изображения: {e}")
+                # Если не удалось отправить с изображением, отправляем только текст
+                await client.send_message(channel, text, parse_mode='HTML')
+        else:
+            # Если нет изображения, отправляем просто текст
+            await client.send_message(channel, text, parse_mode='HTML')
+        
+        # Обновляем время последнего поста
+        ad_last_posted[channel_id] = datetime.now()
+        save_ad_last_posted()
+        
+        logger.info(f"Рекламный пост #{post['id']} опубликован в канал {channel.title}")
+        return True
+    except Exception as e:
+        logger.error(f"Ошибка при публикации рекламного поста в канал {channel_id}: {e}")
+        return False
+
+# Функция автоматического постинга рекламы
+async def auto_post_advertisements():
+    """Автоматическая публикация рекламных постов по расписанию"""
+    while True:
+        try:
+            current_time = datetime.now()
+            
+            for channel_id, schedule in ad_schedule.items():
+                if schedule.get('enabled', False) and ad_posts:
+                    last_posted = ad_last_posted.get(channel_id)
+                    
+                    # Проверяем, нужно ли опубликовать новый пост
+                    if (not last_posted or 
+                        (current_time - last_posted).total_seconds() >= schedule['interval_hours'] * 3600):
+                        
+                        # Выбираем случайный пост
+                        post = random.choice(ad_posts)
+                        await publish_ad_post(post, channel_id)
+                        
+                        # Ждем 5 секунд между постами в разные каналы
+                        await asyncio.sleep(5)
+            
+            # Проверяем посты с фиксированной датой публикации
+            for post in ad_posts:
+                if post.get('schedule_date') and post['schedule_date'] <= current_time:
+                    # Публикуем пост во все каналы с включенной рекламой
+                    for channel_id, schedule in ad_schedule.items():
+                        if schedule.get('enabled', False):
+                            await publish_ad_post(post, channel_id)
+                            await asyncio.sleep(5)
+                    
+                    # Удаляем дату публикации, чтобы не публиковать повторно
+                    post.pop('schedule_date', None)
+                    save_ad_posts()
+            
+        except Exception as e:
+            logger.error(f"Ошибка в задаче автопостинга рекламы: {e}")
+        
+        # Ждем 1 минуту перед следующей проверкой
+        await asyncio.sleep(60)
+
+# Запуск задачи автопостинга
+async def start_ad_posting_task():
+    """Запускает задачу автопостинга рекламы"""
+    global ad_posting_task
+    if ad_posting_task is None or ad_posting_task.done():
+        ad_posting_task = asyncio.create_task(auto_post_advertisements())
+        logger.info("Задача автопостинга рекламы запущена")
+
+# Остановка задачи автопостинга
+async def stop_ad_posting_task():
+    """Останавливает задачу автопостинга рекламы"""
+    global ad_posting_task
+    if ad_posting_task and not ad_posting_task.done():
+        ad_posting_task.cancel()
+        try:
+            await ad_posting_task
+        except asyncio.CancelledError:
+            pass
+        logger.info("Задача автопостинга рекламы остановлена")
+
+# Включение/выключение автопостинга
+@dp.callback_query_handler(lambda c: c.data == 'toggle_ad_posting')
+async def toggle_ad_posting_handler(callback_query: types.CallbackQuery):
+    global ad_posting_task
+    
+    if ad_posting_task and not ad_posting_task.done():
+        await stop_ad_posting_task()
+        status = "выключен"
+    else:
+        await start_ad_posting_task()
+        status = "включен"
+    
+    await bot.answer_callback_query(
+        callback_query.id,
+        f"Автопостинг рекламы {status}",
+        show_alert=True
+    )
+
 # Обработчики отмены для других состояний
 @dp.message_handler(commands=['cancel'], state=[ChannelAdding.waiting_for_channel_id,
                                                DestinationChannelAdding.waiting_for_destination_channel_id])
@@ -1095,9 +1673,6 @@ async def process_callback_list_channels(callback_query: types.CallbackQuery):
     await bot.answer_callback_query(callback_query.id)
     await list_channels(callback_query.message)
 
-class DestinationChannelAdding(StatesGroup):
-    waiting_for_destination_channel_id = State()
-
 @dp.callback_query_handler(lambda c: c.data == 'add_destination_channel')
 async def process_callback_add_destination_channel(callback_query: types.CallbackQuery):
     await DestinationChannelAdding.waiting_for_destination_channel_id.set()
@@ -1211,7 +1786,8 @@ async def help(message: types.Message):
         "/list_destination_channels - Показать список каналов-получателей\n"
         "/set_channel_mapping - Установить соответствие между каналами\n"
         "/last_messages (ко-во сообщений или all, если все) - Отправить последние сообщения с каналов\n\n"
-        "Для настройки приветствия используйте кнопку 'Настройки приветствия' в главном меню."
+        "Для настройки приветствия используйте кнопку 'Настройки приветствия' в главном меню.\n"
+        "Для управления рекламой используйте кнопку '📢 Управление рекламой' в главном меню."
     )
 
     await message.reply(help_message)
@@ -1476,6 +2052,9 @@ if __name__ == "__main__":
             dp.register_message_handler(start, commands=['start'], commands_prefix='/')
             dp.register_message_handler(help, commands=['help'], commands_prefix='/')
 
+            # Запускаем задачу автопостинга рекламы
+            await start_ad_posting_task()
+
             await dp.start_polling()
 
         except Exception as e:
@@ -1483,6 +2062,9 @@ if __name__ == "__main__":
             await send_notification(f"❌ Произошла ошибка: {str(e)}")
 
         finally:
+            # Останавливаем задачу автопостинга
+            await stop_ad_posting_task()
+            
             # Отправка уведомления об остановке бота
             await send_notification("🛑 Бот остановлен")
 
